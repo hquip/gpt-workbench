@@ -1,0 +1,219 @@
+diff --git a/at_check.py b/at_check.py
+index fecf60c..2ec591d 100644
+--- a/at_check.py
++++ b/at_check.py
+@@ -1,21 +1,8 @@
+-"""Kiểm tra một acc đã lên Plus chưa, dựa vào chính Access Token.
++"""Keep access-token validity separate from verified subscription evidence.
+ 
+-Cách làm bám theo project `gpt-auto-register-main` (`token_401_panel_8812/app.py`):
+-
+-  * `access_status()` — `GET api.openai.com/v1/me` bằng Bearer AT.
+-       401 = AT hết hiệu lực. Trong luồng này, sau khi khách duyệt mandate ₹0 và
+-       trả tiền, OpenAI nâng acc lên Plus và vô hiệu hoá AT cũ -> 401 là dấu hiệu
+-       THÀNH CÔNG, không phải lỗi.
+-  * `account_promo()` — `GET chatgpt.com/backend-api/accounts/check/v4-2023-04-27`.
+-       `trial_status`:
+-         `active`       = đang trong trial -> đã lên Plus
+-         `eligible`     = vẫn còn ưu đãi -> chưa dùng
+-         `not_eligible` = không có ưu đãi
+-
+-`check()` chạy cả hai, trả dict gọn kèm `plus` là kết luận cuối.
+-
+-Dùng proxy của chính task (exit IP Ấn Độ như lúc chạy) vì `chatgpt.com` chặn IP
+-datacenter; thiếu proxy thì vẫn chạy để không mất kết quả.
++HTTP 401 is an authentication failure. Only a successful accounts/check
++response with explicit Plus entitlement can establish Plus; an unreadable
++response stays unknown rather than becoming either Plus or Free.
+ """
+ 
+ from __future__ import annotations
+@@ -72,12 +59,12 @@ def trial_offer(payload: Any) -> tuple[str, str]:
+         return "unknown", ""
+     accounts = payload.get("accounts")
+     if isinstance(accounts, dict) and accounts:
+-        entry = next(iter(accounts.values()), {})
++        entry = accounts.get("default") or next(iter(accounts.values()), {})
+         if not isinstance(entry, dict):
+             entry = {}
+         entitlement = entry.get("entitlement") if isinstance(entry.get("entitlement"), dict) else {}
+         account_info = entry.get("account") if isinstance(entry.get("account"), dict) else {}
+-        if entitlement.get("trial") or entitlement.get("is_active_subscription_gratis"):
++        if entitlement.get("trial") is True or entitlement.get("is_active_subscription_gratis") is True:
+             return "active", str(entitlement.get("subscription_plan") or "plus")
+         promos = entry.get("eligible_promo_campaigns")
+         promo_data = account_info.get("promo_data")
+@@ -93,6 +80,28 @@ def trial_offer(payload: Any) -> tuple[str, str]:
+     return "unknown", ""
+ 
+ 
++def subscription_evidence(payload: Any) -> str:
++    if not isinstance(payload, dict) or not isinstance(payload.get("accounts"), dict):
++        return "unknown"
++    accounts = payload["accounts"]
++    entry = accounts.get("default") or next(iter(accounts.values()), {})
++    if not isinstance(entry, dict):
++        return "unknown"
++    account = entry.get("account") if isinstance(entry.get("account"), dict) else {}
++    entitlement = entry.get("entitlement") if isinstance(entry.get("entitlement"), dict) else {}
++    if account.get("is_deactivated") is True:
++        return "unknown"
++    plan = str(entitlement.get("subscription_plan") or account.get("plan_type") or "").lower()
++    active = entitlement.get("has_active_subscription")
++    if plan in {"plus", "chatgptplusplan"} and active is not False:
++        return "plus_active"
++    if plan in {"pro", "team", "business", "enterprise", "chatgptteamplan", "chatgptproplan"} and active is not False:
++        return "other_paid"
++    if plan == "free" and active is False:
++        return "free"
++    return "unknown"
++
++
+ def account_promo(access_token: str, proxy: str = "", timeout: int = 25) -> dict:
+     """Trạng thái ưu đãi/trial của acc. `ok=False` khi không gọi được."""
+     token = str(access_token or "").strip()
+@@ -118,25 +127,26 @@ def account_promo(access_token: str, proxy: str = "", timeout: int = 25) -> dict
+         data = resp.json()
+     except ValueError:
+         data = {}
+-    trial_status, detail = trial_offer(data)
++    trial_status, detail = trial_offer(data) if status == 200 else ("unknown", "")
+     return {
+         "ok": 200 <= status < 300,
+         "status": status,
+         "trial_status": trial_status,
+         "detail": detail,
++        "subscription_status": subscription_evidence(data) if status == 200 else "unknown",
+     }
+ 
+ 
+ def check(access_token: str, proxy: str = "", timeout: int = 20) -> dict:
+-    """Chạy cả hai phép kiểm và kết luận.
+-
+-    `plus` = True khi AT đã 401 (acc bị nâng cấp/vô hiệu hoá AT cũ) HOẶC acc đang
+-    trong trial. Trả kèm `note` để UI hiện chi tiết thô khi cần tra.
+-    """
++    """Return True/False/None from verified subscription evidence, never AT 401."""
+     at = access_status(access_token, proxy, timeout)
+     promo = account_promo(access_token, proxy, max(timeout, 25))
+     trial = str(promo.get("trial_status") or "unknown")
+-    plus = (at == 401) or (trial == "active")
++    subscription = str(promo.get("subscription_status") or "unknown")
++    if not promo.get("ok") or int(promo.get("status") or 0) != 200:
++        subscription = "unknown"
++    plus = True if subscription == "plus_active" else False if subscription in {"free", "other_paid"} else None
+     note = "AT %s · promo %s" % (at or "?", trial)
+-    return {"plus": plus, "at_status": at, "trial_status": trial,
++    return {"plus": plus, "at_status": at, "trial_status": trial, "subscription_status": subscription,
++            "auth_status": "token_invalid" if at == 401 else "valid" if at == 200 else "unknown",
+             "promo_status": int(promo.get("status") or 0), "note": note}
+diff --git a/web/engine.py b/web/engine.py
+index 8743fef..3fa2e68 100644
+--- a/web/engine.py
++++ b/web/engine.py
+@@ -831,13 +831,14 @@ def _plus_check_loop(job: Job, task: Task, token: str, proxy: str) -> None:
+     except ImportError as exc:
+         job.log_line("[%s] plus: khong import duoc at_check (%s)" % (task.task_id, exc))
+         with job._lock:
+-            task.plus_state = "not_plus"
++            task.plus_state = "unknown"
+         return
+     # Dò NGAY lần đầu, rồi cách nhau đúng PLUS_CHECK_EVERY_SECS cho tới khi hết hạn
+     # dò. (Trước đây lặp qua danh sách mốc rồi `sleep(mốc)` -> các mốc bị CỘNG DỒN,
+     # nhịp thật thưa dần chứ không phải cách đều.)
+     deadline = time.monotonic() + PLUS_CHECK_MAX_SECS
+     attempt = 0
++    last_conclusive = False
+     while True:
+         attempt += 1
+         try:
+@@ -846,11 +847,12 @@ def _plus_check_loop(job: Job, task: Task, token: str, proxy: str) -> None:
+             job.log_line("[%s] plus: loi khi kiem tra (%s)" % (task.task_id, str(exc)[:120]))
+             res = None
+         if res is not None:
+-            plus = bool(res.get("plus"))
++            plus = res.get("plus") is True
++            last_conclusive = res.get("plus") is False
+             with job._lock:
+                 task.plus_checked_at = int(time.time())
+                 task.plus_note = str(res.get("note") or "")
+-                task.plus_state = "plus" if plus else "checking"
++                task.plus_state = "plus" if plus else "not_plus" if last_conclusive else "unknown"
+             job.emit({"type": "task_plus", "task_id": task.task_id,
+                       "plus_state": task.plus_state, "plus_note": task.plus_note,
+                       "plus_checked_at": task.plus_checked_at})
+@@ -863,9 +865,9 @@ def _plus_check_loop(job: Job, task: Task, token: str, proxy: str) -> None:
+             break
+         time.sleep(min(PLUS_CHECK_EVERY_SECS, left))
+     with job._lock:
+-        if task.plus_state == "checking":
+-            task.plus_state = "not_plus"
+-    job.emit({"type": "task_plus", "task_id": task.task_id, "plus_state": "not_plus",
++        if task.plus_state != "plus":
++            task.plus_state = "not_plus" if last_conclusive else "unknown"
++    job.emit({"type": "task_plus", "task_id": task.task_id, "plus_state": task.plus_state,
+               "plus_note": task.plus_note, "plus_checked_at": task.plus_checked_at})
+     job.log_line("[%s] plus: chua len Plus sau %d lan do trong %ds (%s)"
+                  % (task.task_id, attempt, PLUS_CHECK_MAX_SECS, task.plus_note))
+diff --git a/web/static/app.js b/web/static/app.js
+index b3a4118..aa70766 100644
+--- a/web/static/app.js
++++ b/web/static/app.js
+@@ -398,6 +398,7 @@ const CHIP_PLUS = {
+   plus: ['Plus Success', 'chip-green'],
+   checking: ['Checking Plus…', 'chip-amber'],
+   not_plus: ['Not Plus', 'chip-gray'],
++  unknown: ['Subscription unknown', 'chip-gray'],
+ };
+ 
+ function setChip(t) {
+diff --git a/tests/test_at_check.py b/tests/test_at_check.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_at_check.py
+@@ -0,0 +1,45 @@
++import unittest
++from unittest.mock import patch
++import at_check
++import sys
++import threading
++from pathlib import Path
++from types import SimpleNamespace
++
++
++class SubscriptionEvidenceTests(unittest.TestCase):
++    def test_401_never_proves_plus_or_free(self):
++        with patch.object(at_check,"access_status",return_value=401), patch.object(at_check,"account_promo",return_value={"ok":False,"status":401,"trial_status":"unknown"}):
++            result=at_check.check("expired")
++        self.assertIsNone(result["plus"])
++        self.assertEqual(result["subscription_status"],"unknown")
++        self.assertEqual(result["auth_status"],"token_invalid")
++
++    def test_verified_plus_overrides_unrelated_api_token_401(self):
++        with patch.object(at_check,"access_status",return_value=401), patch.object(at_check,"account_promo",return_value={"ok":True,"status":200,"subscription_status":"plus_active"}):
++            self.assertIs(at_check.check("token")["plus"],True)
++
++    def test_error_response_with_active_words_is_not_evidence(self):
++        with patch.object(at_check,"access_status",return_value=200), patch.object(at_check,"account_promo",return_value={"ok":False,"status":403,"subscription_status":"plus_active","trial_status":"active"}):
++            self.assertIsNone(at_check.check("token")["plus"])
++
++    def test_eligible_offer_and_trial_flag_do_not_establish_subscription(self):
++        for entitlement in ({"trial":True},{"trial":"false"}):
++            payload={"accounts":{"default":{"account":{"plan_type":"free"},"entitlement":entitlement}}}
++            self.assertEqual(at_check.subscription_evidence(payload),"unknown")
++
++    def test_explicit_paid_and_free_plans_are_separate(self):
++        for plan,active,expected in [("plus",True,"plus_active"),("pro",True,"other_paid"),("free",False,"free"),("plus",False,"unknown")]:
++            self.assertEqual(at_check.subscription_evidence({"accounts":{"default":{"account":{"plan_type":plan},"entitlement":{"has_active_subscription":active}}}}),expected)
++
++    def test_background_timeout_does_not_turn_unknown_subscription_into_free(self):
++        sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'web'))
++        import engine
++        job=SimpleNamespace(_lock=threading.RLock(),emit=lambda event:None,log_line=lambda message:None)
++        task=SimpleNamespace(task_id='t1',plus_state='checking',plus_checked_at=0,plus_note='')
++        with patch.object(at_check,'check',return_value={'plus':None,'note':'AT 401 · promo unknown'}),patch.object(engine.time,'monotonic',side_effect=[0,99999]):
++            engine._plus_check_loop(job,task,'expired','')
++        self.assertEqual(task.plus_state,'unknown')
++
++
++if __name__=="__main__":unittest.main()
